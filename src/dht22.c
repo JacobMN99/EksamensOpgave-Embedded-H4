@@ -20,8 +20,12 @@
 // No pulse in the protocol is longer than 80 us, so 100 us means "the sensor is gone"
 #define PULSE_TIMEOUT_TICKS  US_TO_TICKS(100)
 
-// A high pulse longer than this is a 1 (0 = 26-28 us, 1 = 70 us)
-#define BIT_THRESHOLD_TICKS  US_TO_TICKS(48)
+// A high pulse longer than this is a 1. The datasheet says 0 = 26-28 us and 1 = 70 us, but the
+// polling loop measures the pulses too short (it is slow without optimization, -O0).
+// Measured on 1200 bits (2026-12-18): 0 = 13-27.5 us, 1 = 48-61.5 us, nothing in between.
+// 38 us is in the middle of that gap, with approx. 10 us margin to both sides. It also works
+// with optimization, where the pulses are measured closer to 27 us and 70 us.
+#define BIT_THRESHOLD_TICKS  US_TO_TICKS(38)
 
 static inline uint8_t ReadLevel(const Dht22_Pin_t *Sensor)
 {

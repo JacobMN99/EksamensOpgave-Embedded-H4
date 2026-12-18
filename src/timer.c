@@ -28,7 +28,7 @@ void Timer1_Init_ms(uint16_t timeout_ms)
 
     // 3. Calculate OCR1A from the wanted number of milliseconds.
     //    Ticks = (F_CPU / Prescaler / 1000) * timeout_ms
-    //    At 8 MHz and prescaler 256: 31,250 ticks per second -> 1000 ms = 31,250 ticks
+    //    At 16 MHz and prescaler 256: 62,500 ticks per second -> 1000 ms = 62,500 ticks
     uint32_t ticks = ((F_CPU / 256UL) * timeout_ms) / 1000UL;
 
     if (ticks > 0)
@@ -61,7 +61,7 @@ void Timer0_Init_1ms(void)
     // CTC mode: WGM02:0 = 010 -> WGM01 in TCCR0A
     TCCR0A |= (1 << WGM01);
 
-    // F_CPU / 64 / 1000 ticks per ms (8 MHz: 125 -> OCR0A = 124)
+    // F_CPU / 64 / 1000 ticks per ms (16 MHz: 250 -> OCR0A = 249)
     OCR0A = (uint8_t)((F_CPU / 64UL / 1000UL) - 1);
 
     // Prescaler 64: CS01 = 1, CS00 = 1
@@ -87,7 +87,7 @@ ISR(TIMER0_COMPA_vect)
 }
 
 // =====================================================================
-// Timer 2 - free running 1 us (8 MHz) time base for the DHT22
+// Timer 2 - free running time base for the DHT22 (16 MHz / 8 = 2 ticks per us)
 // =====================================================================
 
 void Timer2_Init_FreeRunning(void)

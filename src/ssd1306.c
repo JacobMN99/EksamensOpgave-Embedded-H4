@@ -2,7 +2,7 @@
  * @file ssd1306.c
  * @author jma
  * @date 2026-11-30
- * @brief Text driver for a 128x64 SSD1306 OLED display on TWI0 (I2C)
+ * @brief Text driver for a 128x32 or 128x64 SSD1306 OLED display on TWI0 (I2C)
  *
  * Every I2C transfer to the SSD1306 starts with a control byte:
  *   0x00 -> the following bytes are commands
@@ -122,19 +122,26 @@ static const uint8_t Font5x7[] PROGMEM =
     0x00, 0x06, 0x09, 0x09, 0x06, // 0x7F degree sign (own glyph, see SSD1306_DEGREE_CHAR)
 };
 
-// Init sequence for a 128x64 module with the internal charge pump (the common 0.96" module)
+// COM pins hardware configuration: sequential for 128x32, alternative for 128x64 (see the datasheet, command 0xDA)
+#if SSD1306_HEIGHT == 32
+#define COM_PINS_CONFIG 0x02
+#else
+#define COM_PINS_CONFIG 0x12
+#endif
+
+// Init sequence for a module with the internal charge pump (the common 0.91" and 0.96" modules)
 static const uint8_t InitCommands[] PROGMEM =
 {
     0xAE,           // Display off
     0xD5, 0x80,     // Clock divide ratio / oscillator frequency (default)
-    0xA8, 0x3F,     // Multiplex ratio = 64 - 1
+    0xA8, SSD1306_HEIGHT - 1,   // Multiplex ratio = number of pixel rows - 1
     0xD3, 0x00,     // Display offset = 0
     0x40,           // Display start line = 0
     0x8D, 0x14,     // Charge pump on
     0x20, 0x00,     // Horizontal addressing mode: column and page advance automatically
     0xA1,           // Segment remap: column 127 -> SEG0 (so text is not mirrored)
     0xC8,           // COM scan direction: remapped (so text is not upside down)
-    0xDA, 0x12,     // COM pins configuration for 128x64
+    0xDA, COM_PINS_CONFIG,      // COM pins configuration (depends on the height)
     0x81, 0xCF,     // Contrast
     0xD9, 0xF1,     // Pre-charge period
     0xDB, 0x40,     // VCOMH deselect level
@@ -222,6 +229,11 @@ uint8_t Ssd1306_Init(void)
     Twi0_Stop();
 
     Ssd1306_Clear();
+    return DisplayPresent;
+}
+
+uint8_t Ssd1306_IsPresent(void)
+{
     return DisplayPresent;
 }
 

@@ -8,9 +8,10 @@
 #ifndef PROJECTDEFINES_H_
 #define PROJECTDEFINES_H_
 
-// The clock is 8 MHz on this board (measured 2026-11-30 in Opgave5: with F_CPU = 16 MHz the
-// UARTs ran at half the baud rate and the 1 second timer took exactly 2.000 s).
-#define F_CPU 8000000UL
+// The clock is 16 MHz on this board (measured 2026-12-17: with F_CPU = 8 MHz the UART ran at
+// 19200 instead of 9600 baud, and the program time ran exactly 2x faster than the PC clock).
+// Everything else (timers, baud rate, I2C) is calculated from F_CPU.
+#define F_CPU 16000000UL
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
@@ -20,7 +21,7 @@
 // =====================================================================
 
 // Period of the Timer 1 interrupt in ms (the assignment suggests 500 ms - 1 s).
-// Max. approx. 2097 ms at 8 MHz and prescaler 256.
+// Max. approx. 1048 ms at 16 MHz and prescaler 256.
 #define TIMER_INTERRUPT_MS              1000
 
 // The DHT22 measurements are done in every N'th Timer 1 interrupt.

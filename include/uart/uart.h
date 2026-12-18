@@ -46,6 +46,10 @@ void Uart_Init(UartId_t Id);
 void Uart_PutChar(UartId_t Id, char Ch);
 void Uart_PutString(UartId_t Id, const char *Text);
 
+// Same as Uart_PutString(), but the text is in flash (made with PSTR("...") or PROGMEM).
+// Constant texts are kept in flash, so they do not use any of the 2 KB RAM.
+void Uart_PutString_P(UartId_t Id, const char *FlashText);
+
 // Returns 1 and the next received byte in *Ch, or 0 if nothing has been received
 uint8_t Uart_GetChar(UartId_t Id, char *Ch);
 

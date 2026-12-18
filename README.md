@@ -1,7 +1,7 @@
 
 # EksamensOpgave (My_Project)
 
-Embedded C-projekt til **ATmega328PB** (8 MHz målt på boardet), bygget med XC8 i MPLAB for VS Code og debugget via mEDBG.
+Embedded C-projekt til **ATmega328PB** (16 MHz målt på boardet), bygget med XC8 i MPLAB for VS Code og debugget via mEDBG.
 
 Opgavebeskrivelsen ligger i [res/Embedded Lars Opgave.pdf](res/Embedded%20Lars%20Opgave.pdf).
 
@@ -15,12 +15,18 @@ Opgavebeskrivelsen ligger i [res/Embedded Lars Opgave.pdf](res/Embedded%20Lars%2
 | Rød/grøn LED toggles i hvert Timer Interrupt | Rød **PB0**, grøn **PB1**. Begge bits toggles i én skrivning (`PORTB ^= ...`), så de altid er modsatte. |
 | Målinger øverst i displayet (SSD1306) | Linje 1-2: `1 T: 23,8°C F:44,5%`. Gradtegnet er lagt ind som et ekstra tegn (0x7F) i fonten i [ssd1306.c](src/ssd1306.c). |
 | Målinger på begge UART's (CP2102) | Hver måling skrives på **UART0 (mEDBG)** og **UART1 (CP2102)**, fx `[00:01:02] DHT1 T: 23,8 C  F: 44,5 %`. Begge UART's er interrupt-drevne med ringbuffere. |
-| Slå DHT22 #2 fra/til med UART-kommando | **UART0**: `1` = til, `0` = fra, `?` = hjælp. Når #2 er slået fra, måles den ikke, og linje 2 viser `2 off`. |
+| Slå DHT22 #2 fra/til med UART-kommando | **UART0**: `1` = til, `0` = fra, `?` = hjælp (og genstart af displayet, med status `Display: OK` / `svarer ikke`). Når #2 er slået fra, måles den ikke, og linje 2 viser `2 off`. |
 | 2 eksterne knapper til DHT22 #2 | **PD2 (INT0)** = til, **PD3 (INT1)** = fra. 50 ms debounce med Timer 0. |
 | LED 3 fra PC uanset port og bit | **UART1**: `B2=1`, `D7=0`, `C3=T` (vælger pin og tænder/slukker/toggler) eller bare `1` / `0` / `T` for den valgte pin. LED'en beskrives med **pointere** til PORT- og DDR-registret ([led_control.c](src/led_control.c)), så samme kode virker på port B, C, D og E. Optagede pins afvises. |
-| Brug alle 8 linjer | Se displaylayout herunder. |
+| Brug alle linjer i displayet | Displayet er et **128×32-modul med 4 linjer**. Programmet har 8 rækker, som deles om linjerne, se herunder. |
 
 ### Display
+
+Displayet er et SSD1306 på **128×32 pixels = 4 linjer á 21 tegn** (`SSD1306_HEIGHT` i [ssd1306.h](include/display/ssd1306.h)).
+Linje 1-2 viser altid de to DHT22'ere, som opgaven kræver. Linje 3-4 skifter hvert 3. sekund
+(`DISPLAY_PAGE_SECONDS` i [main.c](src/main.c)) mellem tre sider: række 3-4, 5-6 og 7-8 herunder.
+Ved en kommando eller et knaptryk vises side 3 (LED 3 og seneste hændelse) med det samme.
+Sættes `SSD1306_HEIGHT` til 64, vises alle 8 rækker på én gang på et 128×64-display.
 
 ```
 1 T: 23,8°C F:44,5%     DHT22 #1

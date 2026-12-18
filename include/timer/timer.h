@@ -20,7 +20,7 @@
 #define TIMER2_TICKS_PER_US ((uint8_t)(F_CPU / 8UL / 1000000UL))
 
 // Sets up Timer 1 in CTC mode with an interrupt every timeout_ms
-// (max. approx. 2097 ms at 8 MHz and prescaler 256)
+// (max. approx. 1048 ms at 16 MHz and prescaler 256)
 void Timer1_Init_ms(uint16_t timeout_ms);
 
 // Sets up Timer 0 to give an interrupt every millisecond

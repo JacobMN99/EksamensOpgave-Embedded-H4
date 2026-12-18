@@ -11,7 +11,7 @@
  *    (PD2 = on, PD3 = off). When it is off, line 2 in the display shows "off".
  *  - LED 3 can be moved to any free port/bit and turned on/off from the PC on UART1 (CP2102).
  *
- *  Display (8 lines of 21 characters, the degree sign is an extra glyph in the font):
+ *  The program has 8 display rows of 21 characters (the degree sign is an extra glyph in the font):
  *    0  1 T: 23,8°C F:44,5%    DHT22 #1
  *    1  2 T: 23,6°C F:45,0%    DHT22 #2, or "2 off"
  *    2  Gns T:23,7°C F:44,8%   average of the sensors measured
@@ -20,6 +20,11 @@
  *    5  Fejl D1:0 D2:0         failed readings per sensor
  *    6  LED3 PB2: TAENDT       the pin and state of LED 3
  *    7  > B2=1 ok              the last command / button event
+ *
+ *  On the 128x32 display (4 lines) rows 0-1 are always shown in the two top lines, as the
+ *  assignment requires. Lines 3-4 change every DISPLAY_PAGE_SECONDS between three "pages":
+ *  rows 2-3, rows 4-5 and rows 6-7. A command or button event shows rows 6-7 at once.
+ *  On a 128x64 display (SSD1306_HEIGHT = 64) all 8 rows are shown at the same time.
  */
 #include "measurement/measurement.h"
 #include "timer/timer.h"
@@ -30,9 +35,11 @@
 #include "ProjectDefines.h"
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/pgmspace.h>
 
 #define DISPLAY_COLUMNS   21   // 128 pixels / 6 pixels per character
 #define COMMAND_MAX_LEN   8    // Longest LED command is "B2=1" - a bit of room for mistakes
@@ -47,12 +54,22 @@ enum
     ROW_TIME,
     ROW_ERRORS,
     ROW_LED3,
-    ROW_EVENT
+    ROW_EVENT,
+    ROW_COUNT
 };
 
 #define ROW_BIT(Row) ((uint8_t)(1 << (Row)))
 
+// Rows 0-1 (the DHT22 sensors) are always shown. The other rows share the remaining lines
+// and are shown one "page" at a time if the display does not have room for all of them.
+#define FIXED_ROWS            2
+#define ROTATING_LINES        (SSD1306_PAGES - FIXED_ROWS)                            // 2 on 128x32, 6 on 128x64
+#define DISPLAY_PAGE_COUNT    ((ROW_COUNT - FIXED_ROWS + ROTATING_LINES - 1) / ROTATING_LINES)  // 3 or 1
+#define DISPLAY_PAGE_SECONDS  3     // How long each page is shown
+
 static uint8_t        DirtyRows = 0xFF;   // All rows are drawn at startup
+static uint8_t        DisplayPage = 0;
+static uint32_t       DisplayPageSince = 0;   // Seconds since start when DisplayPage was shown
 static SensorResult_t Results[SENSOR_COUNT];
 static uint16_t       ErrorCount[SENSOR_COUNT];
 static uint16_t       MeasurementCount = 0;
@@ -65,10 +82,48 @@ static char           LastEvent[DISPLAY_COLUMNS + 1] = "Klar";
 // Helpers
 // =====================================================================
 
+#define FORMAT_MAX_LEN    64   // Longest format string used with FormatFlash()
+
+// Copies a text from flash to RAM (at most Size - 1 characters + '\0').
+// XC8's library has no strncpy_P(), so it is read byte by byte with pgm_read_byte().
+static void CopyFromFlash(char *Destination, const char *FlashText, uint8_t Size)
+{
+    uint8_t i = 0;
+    char Ch;
+
+    while (i < Size - 1 && (Ch = (char)pgm_read_byte(FlashText + i)) != '\0')
+    {
+        Destination[i++] = Ch;
+    }
+    Destination[i] = '\0';
+}
+
+// snprintf() with the format string in flash (PSTR("...")).
+// XC8 has no snprintf_P(), so the format is copied to a short buffer on the stack while it is used.
+// That way the many format strings stay in flash and do not use the 2 KB RAM all the time.
+static void FormatFlash(char *Buffer, uint8_t Size, const char *FlashFormat, ...)
+{
+    char Format[FORMAT_MAX_LEN];
+    va_list Args;
+
+    CopyFromFlash(Format, FlashFormat, sizeof(Format));
+
+    va_start(Args, FlashFormat);
+    vsnprintf(Buffer, Size, Format, Args);
+    va_end(Args);
+}
+
 static void PrintBoth(const char *Text)
 {
     Uart_PutString(UART_0, Text);
     Uart_PutString(UART_1, Text);
+}
+
+// Same as PrintBoth(), but for a constant text in flash (PSTR("..."))
+static void PrintBoth_P(const char *FlashText)
+{
+    Uart_PutString_P(UART_0, FlashText);
+    Uart_PutString_P(UART_1, FlashText);
 }
 
 // Writes a value in tenths with a decimal comma: 238 -> "23,8", -5 -> "-0,5"
@@ -82,7 +137,7 @@ static void FormatTenths(char *Buffer, uint8_t Size, int16_t Tenths)
         Sign = "-";
         Value = -Value;
     }
-    snprintf(Buffer, Size, "%s%ld,%ld", Sign, (long)(Value / 10), (long)(Value % 10));
+    FormatFlash(Buffer, Size, PSTR("%s%ld,%ld"), Sign, (long)(Value / 10), (long)(Value % 10));
 }
 
 static uint32_t SecondsSinceStart(void)
@@ -93,15 +148,64 @@ static uint32_t SecondsSinceStart(void)
 static void FormatTime(char *Buffer, uint8_t Size)
 {
     uint32_t Seconds = SecondsSinceStart();
-    snprintf(Buffer, Size, "%02lu:%02lu:%02lu",
+    FormatFlash(Buffer, Size, PSTR("%02lu:%02lu:%02lu"),
              (unsigned long)(Seconds / 3600UL), (unsigned long)((Seconds / 60UL) % 60UL),
              (unsigned long)(Seconds % 60UL));
 }
 
+// ---------- Display pages (only used when the display has fewer lines than rows) ----------
+
+static uint8_t PageOfRow(uint8_t Row)
+{
+    return (uint8_t)((Row - FIXED_ROWS) / ROTATING_LINES);
+}
+
+// The display line a row is written in
+static uint8_t LineOfRow(uint8_t Row)
+{
+    if (Row < FIXED_ROWS)
+    {
+        return Row;
+    }
+    return (uint8_t)(FIXED_ROWS + (Row - FIXED_ROWS) % ROTATING_LINES);
+}
+
+// One bit per row that is on the display right now
+static uint8_t VisibleRows(void)
+{
+    uint8_t Mask = 0;
+
+    for (uint8_t Row = 0; Row < ROW_COUNT; Row++)
+    {
+        if (Row < FIXED_ROWS || PageOfRow(Row) == DisplayPage)
+        {
+            Mask |= ROW_BIT(Row);
+        }
+    }
+    return Mask;
+}
+
+// Shows a page in the rotating lines and redraws its rows
+static void ShowDisplayPage(uint8_t Page)
+{
+    DisplayPage = Page;
+    DisplayPageSince = SecondsSinceStart();
+    DirtyRows |= (uint8_t)(VisibleRows() & ~(ROW_BIT(ROW_SENSOR1) | ROW_BIT(ROW_SENSOR2)));
+}
+
 static void SetEvent(const char *Text)
 {
-    snprintf(LastEvent, sizeof(LastEvent), "%s", Text);
+    FormatFlash(LastEvent, sizeof(LastEvent), PSTR("%s"), Text);
     DirtyRows |= ROW_BIT(ROW_EVENT);
+    ShowDisplayPage(PageOfRow(ROW_EVENT));   // Show the event at once
+}
+
+// Same as SetEvent(), but for a constant text in flash (PSTR("..."))
+static void SetEvent_P(const char *FlashText)
+{
+    CopyFromFlash(LastEvent, FlashText, sizeof(LastEvent));
+    DirtyRows |= ROW_BIT(ROW_EVENT);
+    ShowDisplayPage(PageOfRow(ROW_EVENT));
 }
 
 // A sensor counts in the average and min/max if it was measured, the reading is ok,
@@ -117,11 +221,31 @@ static uint8_t IsValid(uint8_t Index)
 
 static void PrintHelp(void)
 {
-    PrintBoth("\r\n=== EksamensOpgave: 2 x DHT22 ===\r\n"
-              "UART0 (mEDBG):  1 = DHT2 til, 0 = DHT2 fra, ? = hjaelp\r\n"
+    char Line[64];
+
+    PrintBoth_P(PSTR("\r\n=== EksamensOpgave: 2 x DHT22 ===\r\n"
+              "UART0 (mEDBG):  1 = DHT2 til, 0 = DHT2 fra, ? = hjaelp + genstart display\r\n"
               "UART1 (CP2102): LED3 <port><bit>=<0|1|T>, fx B2=1, D7=T\r\n"
               "                eller 1 / 0 / T for den valgte LED3\r\n"
-              "Knapper: PD2 = DHT2 til, PD3 = DHT2 fra\r\n\r\n");
+              "Knapper: PD2 = DHT2 til, PD3 = DHT2 fra\r\n"));
+
+    if (Ssd1306_IsPresent())
+    {
+        FormatFlash(Line, sizeof(Line), PSTR("Display: OK (128x%u, %u linjer)\r\n\r\n"), SSD1306_HEIGHT, SSD1306_PAGES);
+    }
+    else
+    {
+        FormatFlash(Line, sizeof(Line), PSTR("Display: svarer ikke (tjek SDA=PC4, SCL=PC5, VCC, GND)\r\n\r\n"));
+    }
+    PrintBoth(Line);
+}
+
+// Starts the display again (fx after a loose wire has been fixed), redraws everything and prints the help
+static void RestartDisplayAndPrintHelp(void)
+{
+    Ssd1306_Init();
+    DirtyRows = 0xFF;
+    PrintHelp();
 }
 
 // =====================================================================
@@ -154,21 +278,21 @@ static void FormatSensorRow(char *Text, uint8_t Size, uint8_t Index)
 
     if (Index > 0 && !Measurement_IsSensor2Enabled())
     {
-        snprintf(Text, Size, "%u off", Index + 1);
+        FormatFlash(Text, Size, PSTR("%u off"), Index + 1);
     }
     else if (!Results[Index].Measured)
     {
-        snprintf(Text, Size, "%u venter...", Index + 1);
+        FormatFlash(Text, Size, PSTR("%u venter..."), Index + 1);
     }
     else if (Results[Index].Status != DHT22_OK)
     {
-        snprintf(Text, Size, "%u fejl: %s", Index + 1, Dht22_StatusText(Results[Index].Status));
+        FormatFlash(Text, Size, PSTR("%u fejl: %s"), Index + 1, Dht22_StatusText(Results[Index].Status));
     }
     else
     {
         FormatTenths(Temperature, sizeof(Temperature), Results[Index].Reading.TemperatureTenths);
         FormatTenths(Humidity, sizeof(Humidity), (int16_t)Results[Index].Reading.HumidityTenths);
-        snprintf(Text, Size, "%u T: %s%cC F:%s%%", Index + 1, Temperature, SSD1306_DEGREE_CHAR, Humidity);
+        FormatFlash(Text, Size, PSTR("%u T: %s%cC F:%s%%"), Index + 1, Temperature, SSD1306_DEGREE_CHAR, Humidity);
     }
 }
 
@@ -192,12 +316,12 @@ static void FormatAverageRow(char *Text, uint8_t Size)
 
     if (Count == 0)
     {
-        snprintf(Text, Size, "Gns: -");
+        FormatFlash(Text, Size, PSTR("Gns: -"));
         return;
     }
     FormatTenths(Temperature, sizeof(Temperature), (int16_t)(TemperatureSum / Count));
     FormatTenths(Humidity, sizeof(Humidity), (int16_t)(HumiditySum / Count));
-    snprintf(Text, Size, "Gns T:%s%cC F:%s%%", Temperature, SSD1306_DEGREE_CHAR, Humidity);
+    FormatFlash(Text, Size, PSTR("Gns T:%s%cC F:%s%%"), Temperature, SSD1306_DEGREE_CHAR, Humidity);
 }
 
 // Redraws ONE row that has changed. Writing a row takes a few ms, so only one row
@@ -209,11 +333,13 @@ static void UpdateNextDisplayRow(void)
     char Max[8];
     uint8_t Row = 0;
 
-    if (DirtyRows == 0)
+    // Rows that are not on the display right now keep their dirty bit until their page is shown
+    uint8_t Pending = DirtyRows & VisibleRows();
+    if (Pending == 0)
     {
         return;
     }
-    while (!(DirtyRows & ROW_BIT(Row)))
+    while (!(Pending & ROW_BIT(Row)))
     {
         Row++;
     }
@@ -231,35 +357,35 @@ static void UpdateNextDisplayRow(void)
     case ROW_MINMAX:
         if (!HaveMinMax)
         {
-            snprintf(Text, sizeof(Text), "Min: -  Max: -");
+            FormatFlash(Text, sizeof(Text), PSTR("Min: -  Max: -"));
         }
         else
         {
             FormatTenths(Min, sizeof(Min), MinTemperature);
             FormatTenths(Max, sizeof(Max), MaxTemperature);
-            snprintf(Text, sizeof(Text), "Min:%s%c Max:%s%c", Min, SSD1306_DEGREE_CHAR, Max, SSD1306_DEGREE_CHAR);
+            FormatFlash(Text, sizeof(Text), PSTR("Min:%s%c Max:%s%c"), Min, SSD1306_DEGREE_CHAR, Max, SSD1306_DEGREE_CHAR);
         }
         break;
     case ROW_TIME:
     {
         char Time[12];
         FormatTime(Time, sizeof(Time));
-        snprintf(Text, sizeof(Text), "Tid %s #%u", Time, MeasurementCount);
+        FormatFlash(Text, sizeof(Text), PSTR("Tid %s #%u"), Time, MeasurementCount);
         break;
     }
     case ROW_ERRORS:
-        snprintf(Text, sizeof(Text), "Fejl D1:%u D2:%u", ErrorCount[0], ErrorCount[1]);
+        FormatFlash(Text, sizeof(Text), PSTR("Fejl D1:%u D2:%u"), ErrorCount[0], ErrorCount[1]);
         break;
     case ROW_LED3:
-        snprintf(Text, sizeof(Text), "LED3 P%c%u: %s", LedControl_GetPortLetter(), LedControl_GetBit(),
+        FormatFlash(Text, sizeof(Text), PSTR("LED3 P%c%u: %s"), LedControl_GetPortLetter(), LedControl_GetBit(),
                  LedControl_IsOn() ? "TAENDT" : "SLUKKET");
         break;
     default:
-        snprintf(Text, sizeof(Text), "> %s", LastEvent);
+        FormatFlash(Text, sizeof(Text), PSTR("> %s"), LastEvent);
         break;
     }
 
-    WriteRow(Row, Text);
+    WriteRow(LineOfRow(Row), Text);
 }
 
 // =====================================================================
@@ -280,17 +406,17 @@ static void HandleNewResults(void)
     {
         if (i > 0 && !Measurement_IsSensor2Enabled())
         {
-            snprintf(Line, sizeof(Line), "[%s] DHT%u off\r\n", Time, i + 1);
+            FormatFlash(Line, sizeof(Line), PSTR("[%s] DHT%u off\r\n"), Time, i + 1);
         }
         else if (!Results[i].Measured)
         {
             // Turned on after this measurement started - it is measured next time
-            snprintf(Line, sizeof(Line), "[%s] DHT%u venter\r\n", Time, i + 1);
+            FormatFlash(Line, sizeof(Line), PSTR("[%s] DHT%u venter\r\n"), Time, i + 1);
         }
         else if (Results[i].Status != DHT22_OK)
         {
             ErrorCount[i]++;
-            snprintf(Line, sizeof(Line), "[%s] DHT%u fejl: %s\r\n", Time, i + 1, Dht22_StatusText(Results[i].Status));
+            FormatFlash(Line, sizeof(Line), PSTR("[%s] DHT%u fejl: %s\r\n"), Time, i + 1, Dht22_StatusText(Results[i].Status));
         }
         else
         {
@@ -301,7 +427,7 @@ static void HandleNewResults(void)
 
             FormatTenths(Temperature, sizeof(Temperature), T);
             FormatTenths(Humidity, sizeof(Humidity), (int16_t)Results[i].Reading.HumidityTenths);
-            snprintf(Line, sizeof(Line), "[%s] DHT%u T: %s C  F: %s %%\r\n", Time, i + 1, Temperature, Humidity);
+            FormatFlash(Line, sizeof(Line), PSTR("[%s] DHT%u T: %s C  F: %s %%\r\n"), Time, i + 1, Temperature, Humidity);
         }
         PrintBoth(Line);
     }
@@ -324,21 +450,21 @@ static void HandleUart0(void)
         {
         case '1':
             Measurement_SetSensor2Enabled(1);
-            SetEvent("UART0: DHT2 til");
+            SetEvent_P(PSTR("UART0: DHT2 til"));
             break;
         case '0':
             Measurement_SetSensor2Enabled(0);
-            SetEvent("UART0: DHT2 fra");
+            SetEvent_P(PSTR("UART0: DHT2 fra"));
             break;
         case '?':
-            PrintHelp();
+            RestartDisplayAndPrintHelp();
             break;
         case '\r':
         case '\n':
         case ' ':
             break;   // Line endings from the terminal program are ignored
         default:
-            Uart_PutString(UART_0, "Ukendt kommando - brug 1, 0 eller ?\r\n");
+            Uart_PutString_P(UART_0, PSTR("Ukendt kommando - brug 1, 0 eller ?\r\n"));
             break;
         }
     }
@@ -352,19 +478,19 @@ static void HandleLedCommand(const char *Command)
 {
     char Line[48];
 
-    if (strcmp(Command, "?") == 0)
+    if (Command[0] == '?' && Command[1] == '\0')
     {
-        PrintHelp();
+        RestartDisplayAndPrintHelp();
         return;
     }
 
     LedCommandResult_t Result = LedControl_HandleCommand(Command);
 
-    snprintf(Line, sizeof(Line), "LED3 %s: %s -> P%c%u %s\r\n", Command, LedControl_ResultText(Result),
+    FormatFlash(Line, sizeof(Line), PSTR("LED3 %s: %s -> P%c%u %s\r\n"), Command, LedControl_ResultText(Result),
              LedControl_GetPortLetter(), LedControl_GetBit(), LedControl_IsOn() ? "TAENDT" : "SLUKKET");
     Uart_PutString(UART_1, Line);
 
-    snprintf(Line, sizeof(Line), "%s %s", Command, LedControl_ResultText(Result));
+    FormatFlash(Line, sizeof(Line), PSTR("%s %s"), Command, LedControl_ResultText(Result));
     SetEvent(Line);
     DirtyRows |= ROW_BIT(ROW_LED3);
 }
@@ -382,7 +508,7 @@ static void HandleUart1(void)
         {
             if (TooLong)
             {
-                Uart_PutString(UART_1, "LED3: kommandoen er for lang\r\n");
+                Uart_PutString_P(UART_1, PSTR("LED3: kommandoen er for lang\r\n"));
             }
             else if (Length > 0)
             {
@@ -436,7 +562,7 @@ int main(void)
         // 2) A button has been pressed
         if (Buttons_TakePressedFlag())
         {
-            SetEvent(Measurement_IsSensor2Enabled() ? "Knap: DHT2 til" : "Knap: DHT2 fra");
+            SetEvent_P(Measurement_IsSensor2Enabled() ? PSTR("Knap: DHT2 til") : PSTR("Knap: DHT2 fra"));
         }
 
         // 3) DHT22 #2 turned on/off (from UART0 or a button) - show it at once
@@ -448,7 +574,7 @@ int main(void)
             {
                 Results[1].Measured = 0;   // The old values are not shown - "venter" until the next measurement
             }
-            PrintBoth(Sensor2Enabled ? "DHT2 maaling: TIL\r\n" : "DHT2 maaling: FRA\r\n");
+            PrintBoth_P(Sensor2Enabled ? PSTR("DHT2 maaling: TIL\r\n") : PSTR("DHT2 maaling: FRA\r\n"));
             DirtyRows |= ROW_BIT(ROW_SENSOR2) | ROW_BIT(ROW_AVERAGE);
         }
 
@@ -458,10 +584,14 @@ int main(void)
             HandleNewResults();
         }
 
-        // 5) Every timer interrupt: update the time
+        // 5) Every timer interrupt: update the time, and change page on a small display
         if (Measurement_TakeTickFlag())
         {
             DirtyRows |= ROW_BIT(ROW_TIME);
+            if (DISPLAY_PAGE_COUNT > 1 && SecondsSinceStart() - DisplayPageSince >= DISPLAY_PAGE_SECONDS)
+            {
+                ShowDisplayPage((uint8_t)((DisplayPage + 1) % DISPLAY_PAGE_COUNT));
+            }
         }
 
         // 6) Redraw one row in the display

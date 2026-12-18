@@ -15,6 +15,7 @@
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <avr/pgmspace.h>
 
 typedef struct
 {
@@ -73,6 +74,16 @@ void Uart_PutString(UartId_t Id, const char *Text)
     while (*Text != '\0')
     {
         Uart_PutChar(Id, *Text++);
+    }
+}
+
+void Uart_PutString_P(UartId_t Id, const char *FlashText)
+{
+    char Ch;
+
+    while ((Ch = (char)pgm_read_byte(FlashText++)) != '\0')
+    {
+        Uart_PutChar(Id, Ch);
     }
 }
 
